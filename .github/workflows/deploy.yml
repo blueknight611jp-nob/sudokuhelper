@@ -51,4 +51,8 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.3.0
 
