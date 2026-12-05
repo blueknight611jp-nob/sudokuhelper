@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   runApp(const MaterialApp(
@@ -49,6 +51,8 @@ class SudokuHelperPage extends StatefulWidget {
 }
 
 class _SudokuHelperPageState extends State<SudokuHelperPage> {
+  static const String _prefsKey = 'sudoku_helper_saved_state_v1';
+
   final FocusNode _focusNode = FocusNode();
 
   // シンプル・カラーリングやチェーン追跡用の6色パレット
@@ -88,9 +92,13 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
   // Undo履歴スタック
   final List<_BoardSnapshot> _undoStack = [];
 
+  // 起動時のPreferences復元が完了したかどうか
+  bool _isPrefsLoaded = false;
+
   @override
   void initState() {
     super.initState();
+    _loadSavedState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _focusNode.requestFocus();
@@ -102,6 +110,149 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
   void dispose() {
     _focusNode.dispose();
     super.dispose();
+  }
+
+  Map<String, dynamic> _buildStateMap() {
+    return {
+      'version': 2,
+      'isSetupMode': isSetupMode,
+      'selectedIndex': selectedIndex,
+      'board': board,
+      'isInitial': isInitial,
+      'candidates': candidates.map((s) => s.toList()..sort()).toList(),
+      'cellColors': cellColors,
+    };
+  }
+
+  Future<void> _saveStateToPrefs() async {
+    if (!_isPrefsLoaded) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsKey, jsonEncode(_buildStateMap()));
+    } catch (_) {
+      // ストレージ書き込みエラー時はアプリ動作を優先して無視
+    }
+  }
+
+  Future<void> _clearSavedStateFromPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefsKey);
+    } catch (_) {
+      // 無視
+    }
+  }
+
+  Future<void> _loadSavedState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final rawJson = prefs.getString(_prefsKey);
+      if (rawJson != null && rawJson.isNotEmpty) {
+        final decoded = jsonDecode(rawJson);
+        if (decoded is Map<String, dynamic>) {
+          final rawBoard = decoded['board'];
+          if (rawBoard is List && rawBoard.length == 81) {
+            final parsedBoard = <int>[];
+            bool validBoard = true;
+            for (final item in rawBoard) {
+              if (item is! int || item < 0 || item > 9) {
+                validBoard = false;
+                break;
+              }
+              parsedBoard.add(item);
+            }
+
+            if (validBoard) {
+              for (int i = 0; i < 81; i++) {
+                if (parsedBoard[i] != 0 &&
+                    !isValidPlacementOnBoard(parsedBoard, i, parsedBoard[i])) {
+                  validBoard = false;
+                  break;
+                }
+              }
+            }
+
+            if (validBoard && mounted) {
+              final nextSetupMode = decoded['isSetupMode'] is bool
+                  ? decoded['isSetupMode'] as bool
+                  : true;
+
+              final parsedIsInitial = List<bool>.filled(81, false);
+              final rawInitial = decoded['isInitial'];
+              if (rawInitial is List && rawInitial.length == 81) {
+                for (int i = 0; i < 81; i++) {
+                  parsedIsInitial[i] =
+                      (rawInitial[i] == true) && parsedBoard[i] != 0;
+                }
+              } else if (!nextSetupMode) {
+                for (int i = 0; i < 81; i++) {
+                  parsedIsInitial[i] = parsedBoard[i] != 0;
+                }
+              }
+
+              final parsedCandidates =
+                  List<Set<int>>.generate(81, (_) => <int>{});
+              final rawCandidates = decoded['candidates'];
+              if (!nextSetupMode &&
+                  rawCandidates is List &&
+                  rawCandidates.length == 81) {
+                for (int i = 0; i < 81; i++) {
+                  if (parsedBoard[i] == 0 && rawCandidates[i] is List) {
+                    for (final c in rawCandidates[i] as List) {
+                      if (c is int && c >= 1 && c <= 9) {
+                        parsedCandidates[i].add(c);
+                      }
+                    }
+                  }
+                }
+              } else if (!nextSetupMode) {
+                for (int i = 0; i < 81; i++) {
+                  if (parsedBoard[i] == 0) {
+                    parsedCandidates[i] = {
+                      for (int n = 1; n <= 9; n++)
+                        if (isValidPlacementOnBoard(parsedBoard, i, n)) n
+                    };
+                  }
+                }
+              }
+
+              final parsedColors = List<int?>.filled(81, null);
+              final rawColors = decoded['cellColors'];
+              if (rawColors is List && rawColors.length == 81) {
+                for (int i = 0; i < 81; i++) {
+                  final c = rawColors[i];
+                  if (c is int && c >= 0 && c < _paletteColors.length) {
+                    parsedColors[i] = c;
+                  }
+                }
+              }
+
+              int? parsedSelected;
+              final rawSelected = decoded['selectedIndex'];
+              if (rawSelected is int && rawSelected >= 0 && rawSelected < 81) {
+                parsedSelected = rawSelected;
+              }
+
+              setState(() {
+                board = parsedBoard;
+                isInitial = parsedIsInitial;
+                candidates = parsedCandidates;
+                cellColors = parsedColors;
+                isSetupMode = nextSetupMode;
+                selectedIndex = parsedSelected;
+                activeInputNum = null;
+                activeColorBrush = null;
+              });
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // 破損データ等は無視して初期状態で起動
+    } finally {
+      _isPrefsLoaded = true;
+      await _saveStateToPrefs();
+    }
   }
 
   // 全81マスが埋まり、ルール違反がないか判定
@@ -142,6 +293,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
       cellColors = List<int?>.from(prev.cellColors);
       selectedIndex = prev.selectedIndex;
     });
+    _saveStateToPrefs();
   }
 
   // 次の未確定（0）マスを探す（見つからなければ元のindexを返す）
@@ -210,15 +362,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
   }
 
   String _exportJson() {
-    final data = {
-      'version': 2,
-      'isSetupMode': isSetupMode,
-      'board': board,
-      'isInitial': isInitial,
-      'candidates': candidates.map((s) => s.toList()..sort()).toList(),
-      'cellColors': cellColors,
-    };
-    return const JsonEncoder.withIndent('  ').convert(data);
+    return const JsonEncoder.withIndent('  ').convert(_buildStateMap());
   }
 
   bool _importFromText(String rawText) {
@@ -322,6 +466,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
           activeColorBrush = null;
           selectedIndex = null;
         });
+        _saveStateToPrefs();
         return true;
       } catch (e) {
         showErrorAlert('JSONの解析に失敗しました: $e');
@@ -371,6 +516,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
       activeColorBrush = null;
       selectedIndex = null;
     });
+    _saveStateToPrefs();
     return true;
   }
 
@@ -572,6 +718,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
         }
       }
     });
+    _saveStateToPrefs();
   }
 
   void _notifyIfSolved(bool wasSolved) {
@@ -597,6 +744,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
           candidates[idx] = _computeDefaultCandidates(idx);
         }
       });
+      _saveStateToPrefs();
       return;
     }
 
@@ -605,6 +753,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
         setState(() {
           selectedIndex = _findNextEmptyCell(idx, board);
         });
+        _saveStateToPrefs();
       }
       return;
     }
@@ -625,6 +774,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
         selectedIndex = _findNextEmptyCell(idx, board);
       }
     });
+    _saveStateToPrefs();
     _notifyIfSolved(wasSolved);
   }
 
@@ -644,6 +794,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     setState(() {
       candidates[idx] = nextCandidates;
     });
+    _saveStateToPrefs();
   }
 
   // 指定セルに色を塗る（colorIdx == null は消去、同じ色ならトグル消去も可）
@@ -656,11 +807,10 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     setState(() {
       cellColors[idx] = nextColor;
     });
+    _saveStateToPrefs();
   }
 
   // カラーパレットボタン押下時の挙動
-  // - セルが選択中ならそのセルに色を塗る（同じ色なら解除）
-  // - セル未選択、または連続塗りブラシモード中ならブラシを切り替える
   void onColorPalettePressed(int colorIdx) {
     if (isSetupMode) return;
 
@@ -695,6 +845,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     setState(() {
       cellColors = List<int?>.filled(81, null);
     });
+    _saveStateToPrefs();
   }
 
   void onNumberButtonPressed(int num) {
@@ -734,6 +885,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
             board[index] = activeInputNum!;
             selectedIndex = index;
           });
+          _saveStateToPrefs();
         }
         return;
       }
@@ -741,6 +893,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
       setState(() {
         selectedIndex = index;
       });
+      _saveStateToPrefs();
       return;
     }
 
@@ -757,6 +910,30 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     setState(() {
       selectedIndex = index;
     });
+    _saveStateToPrefs();
+  }
+
+  // 選択中のセル内の特定候補数字をタップしたときの切り替え
+  void onCellCandidateTapped(int index, int candidateNum) {
+    _focusNode.requestFocus();
+    if (isSetupMode || board[index] != 0) return;
+
+    // 連続塗りブラシが有効な場合は通常のセルタップ（塗り分け）として処理
+    if (activeColorBrush != null) {
+      onCellTapped(index);
+      return;
+    }
+
+    // まだ選択されていないセルなら、誤タップ防止のためまずそのセルを選択する
+    if (selectedIndex != index) {
+      setState(() {
+        selectedIndex = index;
+      });
+      _saveStateToPrefs();
+      return;
+    }
+
+    toggleCandidate(candidateNum);
   }
 
   // 候補が1つになった未確定セルをダブルクリックするとその数字で確定する
@@ -786,6 +963,8 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     } else if (!isSetupMode && activeColorBrush != null) {
       final targetColor = activeColorBrush == -1 ? null : activeColorBrush;
       _applyColorToCell(nextIndex, targetColor, toggleSame: false);
+    } else {
+      _saveStateToPrefs();
     }
   }
 
@@ -815,6 +994,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
         candidates[idx].add(num);
       }
     });
+    _saveStateToPrefs();
   }
 
   int? _extractDigitFromKey(LogicalKeyboardKey key) {
@@ -915,6 +1095,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
         if (isSetupMode) activeInputNum = null;
         activeColorBrush = null;
       });
+      _saveStateToPrefs();
       return KeyEventResult.handled;
     }
 
@@ -940,7 +1121,6 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     final int? markerColorIdx = !isSetupMode ? cellColors[index] : null;
     final bool isSelected = selectedIndex == index;
 
-    // マーカー色が塗られているセルは、その色をベースに表示する
     if (markerColorIdx != null) {
       final base = _paletteColors[markerColorIdx];
       return base.withValues(alpha: isSelected ? 0.85 : 0.55);
@@ -981,6 +1161,86 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     return isInitial[index] ? Colors.grey.shade200 : Colors.white;
   }
 
+  Widget _buildBoardGrid(double size) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border.all(color: Colors.black, width: 2.5),
+        ),
+        child: GridView.builder(
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 9,
+          ),
+          itemCount: 81,
+          itemBuilder: (context, index) => _buildCell(index, size / 9),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusBanner(bool solved) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (solved)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.teal.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.teal.shade300),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.check_circle, color: Colors.teal.shade700, size: 18),
+                const SizedBox(width: 6),
+                Text(
+                  '完了！全81マスが正しく埋まりました',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.teal.shade900,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (isSetupMode && activeInputNum != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              '「$activeInputNum」を選択中：マスをクリック／矢印キーで連続入力',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: Colors.blue.shade800,
+              ),
+            ),
+          ),
+        if (!isSetupMode && activeColorBrush != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              activeColorBrush == -1
+                  ? '色消しゴムモード：クリック／矢印キーでセルの色を消去（Escで終了）'
+                  : '連続塗りモード中：クリック／矢印キーで塗り分け（Escで終了）',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: Colors.deepPurple.shade700,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final solved = !isSetupMode && isBoardSolved;
@@ -990,7 +1250,11 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
       onKeyEvent: _handleKeyEvent,
       child: Scaffold(
         appBar: AppBar(
-          title: Text(isSetupMode ? '1. 問題の入力' : '2. 回答・候補ヘルパー'),
+          toolbarHeight: 46,
+          title: Text(
+            isSetupMode ? '1. 問題の入力' : '2. 回答・候補ヘルパー',
+            style: const TextStyle(fontSize: 18),
+          ),
           actions: [
             IconButton(
               icon: const Icon(Icons.swap_horiz),
@@ -1007,7 +1271,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                 onPressed: startSolvingMode,
                 child: const Text(
                   '入力完了 →',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                 ),
               )
             else
@@ -1024,99 +1288,94 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                     candidates = List.generate(81, (_) => <int>{});
                     cellColors = List<int?>.filled(81, null);
                   });
+                  _clearSavedStateFromPrefs();
                 },
                 child: const Text('リセット'),
               ),
           ],
         ),
         body: SafeArea(
-          child: Column(
-            children: [
-              if (solved)
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: Colors.teal.shade50,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.teal.shade300),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              // iPad 横画面（幅が十分あり、横長）のときは左右2カラムで全要素を表示
+              final bool isWideLandscape = constraints.maxWidth >= 720 &&
+                  constraints.maxWidth > constraints.maxHeight * 1.15;
+
+              if (isWideLandscape) {
+                final double boardSize = math.max(
+                  240.0,
+                  math.min(
+                    constraints.maxHeight - 16.0,
+                    constraints.maxWidth * 0.56,
                   ),
+                );
+
+                return Padding(
+                  padding: const EdgeInsets.all(8.0),
                   child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      Icon(Icons.check_circle,
-                          color: Colors.teal.shade700, size: 18),
-                      const SizedBox(width: 6),
-                      Text(
-                        '完了！全81マスが正しく埋まりました',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.teal.shade900,
+                      Center(child: _buildBoardGrid(boardSize)),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              _buildStatusBanner(solved),
+                              const SizedBox(height: 8),
+                              _buildControlPanel(),
+                            ],
+                          ),
                         ),
                       ),
                     ],
                   ),
-                ),
-              if (isSetupMode && activeInputNum != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    '「$activeInputNum」を選択中：マスをクリック／矢印キーで連続入力',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.blue.shade800,
-                    ),
-                  ),
-                ),
-              if (!isSetupMode && activeColorBrush != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    activeColorBrush == -1
-                        ? '色消しゴムモード：クリック／矢印キーでセルの色を消去（Escで終了）'
-                        : '連続塗りモード中：クリック／矢印キーで塗り分け（Escで終了）',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.deepPurple.shade700,
-                    ),
-                  ),
-                ),
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: AspectRatio(
-                  aspectRatio: 1.0,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      border: Border.all(color: Colors.black, width: 2.5),
-                    ),
-                    child: GridView.builder(
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 9,
+                );
+              }
+
+              // 縦画面（iPad Chrome ポートレート含む）：
+              // 操作パネルに必要な高さを確保したうえで盤面サイズを自動調整
+              final double reservedControlHeight = isSetupMode ? 76.0 : 172.0;
+              final double maxBoardByHeight =
+                  constraints.maxHeight - reservedControlHeight - 16.0;
+              final double maxBoardByWidth = constraints.maxWidth - 16.0;
+              final double boardSize = math.max(
+                220.0,
+                math.min(maxBoardByWidth, maxBoardByHeight),
+              );
+
+              return Column(
+                children: [
+                  _buildStatusBanner(solved),
+                  Expanded(
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8.0, vertical: 4.0),
+                        child: _buildBoardGrid(boardSize),
                       ),
-                      itemCount: 81,
-                      itemBuilder: (context, index) => _buildCell(index),
                     ),
                   ),
-                ),
-              ),
-              const Spacer(),
-              _buildControlPanel(),
-              const SizedBox(height: 12),
-            ],
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: constraints.maxHeight * 0.42,
+                    ),
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.only(bottom: 8.0),
+                      child: _buildControlPanel(),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
     );
   }
 
-  Widget _buildCell(int index) {
+  Widget _buildCell(int index, double cellSize) {
     int row = index ~/ 9;
     int col = index % 9;
     int val = board[index];
@@ -1128,6 +1387,9 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
         val == 0 &&
         candidates[index].length == 1;
 
+    final double valueFontSize = (cellSize * 0.52).clamp(15.0, 26.0);
+    final double candidateFontSize = (cellSize * 0.24).clamp(9.0, 14.0);
+
     Border border = Border(
       top: BorderSide(
           width: row % 3 == 0 ? 1.8 : 0.6, color: Colors.black87),
@@ -1136,6 +1398,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     );
 
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () => onCellTapped(index),
       onDoubleTap: canDoubleTapConfirm ? () => onCellDoubleTapped(index) : null,
       child: Container(
@@ -1144,7 +1407,6 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
           color: _getCellBackgroundColor(index),
         ),
         child: Container(
-          // 色塗り済みセルが選択されたときも選択位置がすぐ分かるよう内枠を表示
           decoration: isSelected && hasMarkerColor
               ? BoxDecoration(
                   border: Border.all(color: Colors.blue.shade800, width: 2.0),
@@ -1155,7 +1417,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                   child: Text(
                     '$val',
                     style: TextStyle(
-                      fontSize: 22,
+                      fontSize: valueFontSize,
                       fontWeight: isInitial[index] || val == highlightNum
                           ? FontWeight.bold
                           : FontWeight.w500,
@@ -1179,25 +1441,33 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                         bool isHighlightedCandidate =
                             hasCandidate && candidateNum == highlightNum;
 
-                        return Container(
-                          alignment: Alignment.center,
-                          decoration: isHighlightedCandidate
-                              ? BoxDecoration(
-                                  color: Colors.amber.withValues(alpha: 0.45),
-                                  borderRadius: BorderRadius.circular(2),
-                                )
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () =>
+                              onCellCandidateTapped(index, candidateNum),
+                          onDoubleTap: canDoubleTapConfirm
+                              ? () => onCellDoubleTapped(index)
                               : null,
-                          child: Text(
-                            hasCandidate ? '$candidateNum' : '',
-                            style: TextStyle(
-                              fontSize: 11,
-                              height: 1.0,
-                              fontWeight: isHighlightedCandidate
-                                  ? FontWeight.bold
-                                  : FontWeight.w600,
-                              color: isHighlightedCandidate
-                                  ? Colors.indigo.shade900
-                                  : Colors.black87,
+                          child: Container(
+                            alignment: Alignment.center,
+                            decoration: isHighlightedCandidate
+                                ? BoxDecoration(
+                                    color: Colors.amber.withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(2),
+                                  )
+                                : null,
+                            child: Text(
+                              hasCandidate ? '$candidateNum' : '',
+                              style: TextStyle(
+                                fontSize: candidateFontSize,
+                                height: 1.0,
+                                fontWeight: isHighlightedCandidate
+                                    ? FontWeight.bold
+                                    : FontWeight.w600,
+                                color: isHighlightedCandidate
+                                    ? Colors.indigo.shade900
+                                    : Colors.black87,
+                              ),
                             ),
                           ),
                         );
@@ -1219,6 +1489,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10.0),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           // 1〜9 の大きめボタン（確定 / 入力モードではペン選択）
           Row(
@@ -1244,7 +1515,8 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                     padding: const EdgeInsets.symmetric(horizontal: 2.0),
                     child: ElevatedButton(
                       style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        minimumSize: const Size(0, 40),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
                         backgroundColor: bgColor,
                         foregroundColor: fgColor,
                       ),
@@ -1255,7 +1527,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                       child: Text(
                         '$num',
                         style: TextStyle(
-                          fontSize: 18,
+                          fontSize: 17,
                           fontWeight: isActivePen || isCompleted
                               ? FontWeight.bold
                               : FontWeight.normal,
@@ -1266,6 +1538,7 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                 );
               }),
               IconButton(
+                visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.backspace_outlined),
                 onPressed: () {
                   _focusNode.requestFocus();
@@ -1279,17 +1552,18 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
 
           // 回答モードのみ表示：1〜9 の小さめボタン（候補のトグル）＋色分けパレット
           if (!isSetupMode) ...[
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
               children: [
                 const Text(
-                  '候補メモ（タップでON/OFF・1つならダブルクリックで確定）',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                  '候補メモ（選択中セル内タップでもON/OFF可）',
+                  style: TextStyle(fontSize: 11, color: Colors.grey),
                 ),
-                const SizedBox(width: 8),
                 TextButton.icon(
-                  icon: const Icon(Icons.refresh, size: 15),
+                  icon: const Icon(Icons.refresh, size: 14),
                   label: const Text(
                     '候補リセット',
                     style: TextStyle(fontSize: 12),
@@ -1334,7 +1608,8 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                     padding: const EdgeInsets.symmetric(horizontal: 2.0),
                     child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 5),
+                        minimumSize: const Size(0, 32),
+                        padding: const EdgeInsets.symmetric(vertical: 4),
                         backgroundColor: bgColor,
                         foregroundColor: fgColor,
                         side: side,
@@ -1356,9 +1631,12 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                 );
               }),
             ),
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              runSpacing: 4,
               children: [
                 const Text(
                   'セル色分け：',
@@ -1370,47 +1648,43 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                   final bool isSelectedCellColor =
                       selectedIndex != null && cellColors[selectedIndex!] == i;
 
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 3.0),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(16),
-                      onTap: () {
-                        _focusNode.requestFocus();
-                        onColorPalettePressed(i);
-                      },
-                      onLongPress: () {
-                        _focusNode.requestFocus();
-                        toggleColorBrush(i);
-                      },
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: color,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: isBrushActive
-                                ? Colors.black
-                                : (isSelectedCellColor
-                                    ? Colors.blue.shade800
-                                    : Colors.black26),
-                            width: isBrushActive || isSelectedCellColor
-                                ? 2.5
-                                : 1.0,
-                          ),
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: () {
+                      _focusNode.requestFocus();
+                      onColorPalettePressed(i);
+                    },
+                    onLongPress: () {
+                      _focusNode.requestFocus();
+                      toggleColorBrush(i);
+                    },
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: color,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: isBrushActive
+                              ? Colors.black
+                              : (isSelectedCellColor
+                                  ? Colors.blue.shade800
+                                  : Colors.black26),
+                          width: isBrushActive || isSelectedCellColor
+                              ? 2.5
+                              : 1.0,
                         ),
-                        child: isBrushActive
-                            ? const Icon(Icons.brush,
-                                size: 15, color: Colors.black87)
-                            : (isSelectedCellColor
-                                ? const Icon(Icons.check,
-                                    size: 15, color: Colors.black87)
-                                : null),
                       ),
+                      child: isBrushActive
+                          ? const Icon(Icons.brush,
+                              size: 15, color: Colors.black87)
+                          : (isSelectedCellColor
+                              ? const Icon(Icons.check,
+                                  size: 15, color: Colors.black87)
+                              : null),
                     ),
                   );
                 }),
-                const SizedBox(width: 4),
                 // 選択セルの色消去 / 色消しゴムモード
                 InkWell(
                   borderRadius: BorderRadius.circular(16),
@@ -1445,7 +1719,6 @@ class _SudokuHelperPageState extends State<SudokuHelperPage> {
                         size: 16, color: Colors.black54),
                   ),
                 ),
-                const SizedBox(width: 6),
                 TextButton(
                   style: TextButton.styleFrom(
                     padding:
